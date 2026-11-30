@@ -1,30 +1,14 @@
-// ─────────────────────────────────────────────────────────────────────────────
 // railway-github-ffmpeg
+// POST /render            — старый синхронный рендер (оставлен)
+// POST /jobs              — запустить рендер в фоне, вернуть job_id
+// GET  /jobs/:id          — статус: running | done | error
+// GET  /jobs/:id/result   — скачать готовый файл (после этого задача удаляется)
 //
-// Generic HTTP ffmpeg render service for the n8n "Scheduled and Manual Start"
-// block-based pipeline.
-//
-// NO Google authentication here. n8n lists the Drive folder itself and passes
-// PUBLIC download links; this service downloads each URL, runs a bash script,
-// and streams the produced output file straight back. n8n uploads it to Drive.
-//
-// Contract (node "Call Railway FFmpeg" for a block, and the assemble trigger):
-//   POST /render
-//   body: {
-//     topic_title?: string,                 // logging only
-//     files: [ { name, url }, ... ],        // downloaded into the work dir under `name`
-//     script?: string,                      // inline bash to write as run.sh and execute
-//     script_name?: string,                 // OR: name of a downloaded .sh file to run
-//     out?: string                          // output filename to stream back (default final.mp4)
-//   }
-//   -> response: the produced output file (Content-Type: video/mp4) as a binary body.
-//
-// If neither `script` nor `script_name` is given, it runs the newest downloaded *.sh.
-//
-// Auth (inbound, optional): set RENDER_TOKEN, send Authorization: Bearer <RENDER_TOKEN>.
-// ─────────────────────────────────────────────────────────────────────────────
+// body: { topic_title?, files: [{name,url}], script?, script_name?, out? }
+// Auth (опционально): RENDER_TOKEN, заголовок Authorization: Bearer <RENDER_TOKEN>
 
 import express from 'express';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { promises as fs, createReadStream, createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
@@ -102,6 +86,7 @@ function checkAuth(req, res) {
 app.get('/', (_req, res) => res.json({ ok: true, service: 'railway-github-ffmpeg' }));
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
+// ── старый синхронный рендер (оставлен для совместимости) ────────────────────
 app.post('/render', async (req, res) => {
   if (!checkAuth(req, res)) return;
 
@@ -155,6 +140,86 @@ app.post('/render', async (req, res) => {
     else res.end();
   } finally {
     fs.rm(work, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+// ── асинхронные задачи ───────────────────────────────────────────────────────
+const jobs = new Map(); // id -> { status, error, work, outName, startedAt }
+let running = false;    // один рендер за раз, чтобы не упереться в память
+
+async function runJob(id, { topic_title, files, script, script_name, out }) {
+  const job = jobs.get(id);
+  const outName = (out && /^[\w.\-]+$/.test(out)) ? out : 'final.mp4';
+  job.outName = outName;
+  try {
+    job.work = await fs.mkdtemp(path.join(os.tmpdir(), 'render-'));
+    console.log(`[job ${id}] topic="${topic_title || ''}" files=${files.length} out=${outName}`);
+    for (const f of files) {
+      if (!f || !f.name || !f.url) continue;
+      await downloadUrl(f.url, path.join(job.work, f.name));
+    }
+    console.log(`[job ${id}] downloaded`);
+
+    let scriptToRun = 'run.sh';
+    if (typeof script === 'string' && script.trim()) {
+      await fs.writeFile(path.join(job.work, scriptToRun), script, 'utf8');
+    } else if (script_name) {
+      scriptToRun = script_name;
+    } else {
+      const sh = (await fs.readdir(job.work)).filter((n) => /\.sh$/i.test(n)).sort();
+      scriptToRun = sh[sh.length - 1];
+    }
+    if (!scriptToRun) throw new Error('no script to run (provide script, script_name, or a .sh file)');
+
+    await runScript(path.join(job.work, scriptToRun), job.work);
+    await fs.access(path.join(job.work, outName));
+    job.status = 'done';
+    console.log(`[job ${id}] done`);
+  } catch (e) {
+    job.status = 'error';
+    job.error = String((e && e.message) || e).slice(0, 4000);
+    console.error(`[job ${id}] error:`, job.error);
+    if (job.work) fs.rm(job.work, { recursive: true, force: true }).catch(() => {});
+  } finally {
+    running = false;
+  }
+}
+
+app.post('/jobs', (req, res) => {
+  if (!checkAuth(req, res)) return;
+  const { files } = req.body || {};
+  if (!Array.isArray(files) || files.length === 0) {
+    return res.status(400).json({ error: 'files[] is required (array of { name, url })' });
+  }
+  if (running) return res.status(409).json({ error: 'busy, a render is already running' });
+  running = true;
+  const id = crypto.randomUUID();
+  jobs.set(id, { status: 'running', startedAt: Date.now() });
+  runJob(id, req.body); // без await: рендер идёт в фоне
+  res.status(202).json({ job_id: id, status: 'running' });
+});
+
+app.get('/jobs/:id', (req, res) => {
+  if (!checkAuth(req, res)) return;
+  const j = jobs.get(req.params.id);
+  if (!j) return res.status(404).json({ error: 'unknown job' });
+  res.json({ job_id: req.params.id, status: j.status, error: j.error || null });
+});
+
+app.get('/jobs/:id/result', async (req, res) => {
+  if (!checkAuth(req, res)) return;
+  const j = jobs.get(req.params.id);
+  if (!j || j.status !== 'done') return res.status(409).json({ error: 'not ready' });
+  try {
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', `attachment; filename="${j.outName}"`);
+    await pipeline(createReadStream(path.join(j.work, j.outName)), res);
+    fs.rm(j.work, { recursive: true, force: true }).catch(() => {});
+    jobs.delete(req.params.id);
+  } catch (e) {
+    console.error('[result] error:', e);
+    if (!res.headersSent) res.status(500).json({ error: String(e.message || e) });
+    else res.end();
   }
 });
 
